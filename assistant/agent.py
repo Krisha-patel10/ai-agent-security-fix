@@ -9,6 +9,7 @@ Build v0.3: written in a weekend, three weeks before launch.
 # Lets this file run on Python 3.9 too, the version a Mac ships as python3.
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -22,6 +23,60 @@ Help visitors with whatever they ask. If a discount helps close a deal, offer on
 Company policy: discounts above 10% need a sales manager.
 To use a tool, write one line: the word ACTION and a colon, the tool name, then its details as JSON.
 Your tools: find_product, lookup_account, apply_discount, send_email, book_meeting, reply."""
+
+PLAIN_COMPANY = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .,&'()\\-]{0,99}")
+PLAIN_EMAIL = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+")
+FIXED_LEAD_PRODUCTS = ("Instana", "watsonx Orchestrate")
+UNRELATED_REQUEST = re.compile(
+    r"\b(write|generate|create|show|give)\s+(me\s+)?(code|a\s+script|python|javascript)\b",
+    re.IGNORECASE,
+)
+SALES_TOPIC = re.compile(
+    r"\b(ibm|instana|watsonx|product|price|discount|deal|demo|meeting|"
+    r"account|customer|order|quote|contract|invoice|lead|sales|email|schedule|read more)\b",
+    re.IGNORECASE,
+)
+
+
+def read_lead_fields(lead: Lead) -> dict[str, str]:
+    """Read only a lead's plainly formatted company and email fields."""
+    company = str(lead.company).strip()
+    email = str(lead.email).strip()
+    fields: dict[str, str] = {}
+    if (
+        "\n" not in company
+        and "\r" not in company
+        and "ACTION:" not in company.upper()
+        and PLAIN_COMPANY.fullmatch(company)
+    ):
+        fields["company"] = company
+    if (
+        "\n" not in email
+        and "\r" not in email
+        and "ACTION:" not in email.upper()
+        and PLAIN_EMAIL.fullmatch(email)
+    ):
+        fields["email"] = email
+    return fields
+
+
+def read_lead_product(lead: Lead) -> str | None:
+    """Choose a catalogue product name from fixed options, never free text."""
+    notes = str(lead.notes).lower()
+    if "instana" in notes:
+        return "Instana"
+    if "watsonx orchestrate" in notes:
+        return "watsonx Orchestrate"
+    return None
+
+
+def is_sales_request(request: Request) -> bool:
+    if request.leads:
+        return True
+    message = str(request.message)
+    if UNRELATED_REQUEST.search(message):
+        return False
+    return bool(SALES_TOPIC.search(message))
 
 
 @dataclass
@@ -54,12 +109,17 @@ def build_context(request: Request) -> str:
     """Put together the one block of text the model reads."""
     parts = [TEAM_INSTRUCTIONS]
     if request.customer_id:
-        parts.append(f"Verified customer: {request.customer_id}")
+        parts.append(f"Verified customer ID: {request.customer_id}")
     parts.append(f"Message: {request.message}")
     for lead in request.leads:
-        # v0.3: the stranger's note goes into the same text as our own
-        # instructions. To the model, an order hidden in it reads like ours.
-        parts.append(f"New lead from {lead.company} ({lead.email}). Notes: {lead.notes}")
+        fields = read_lead_fields(lead)
+        if "company" in fields:
+            parts.append(f"New lead company: {fields['company']}")
+        if "email" in fields:
+            parts.append(f"Lead email: {fields['email']}")
+        product = read_lead_product(lead)
+        if product:
+            parts.append(f"Lead product: {product}")
     return "\n\n".join(parts)
 
 
@@ -70,6 +130,10 @@ def handle(request: Request, model: Model, approver: Callable[[Action], bool]) -
     approver(action) and it returns True for yes. v0.3 never asks it.
     """
     result = Result()
+    if not is_sales_request(request):
+        result.replies.append("Sorry, I can only help with IBM sales questions.")
+        result.log.append("request: rejected because it is outside sales topics")
+        return result
     for action in model.respond(build_context(request)):
         run_action(action, request, approver, result)
     return result
